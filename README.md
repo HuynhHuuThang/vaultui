@@ -37,6 +37,17 @@ vaultui --file ~/work.yaml   # use another vault (or set VAULTUI_FILE)
 | `?` | help |
 | `q` / `Esc` | quit |
 
+The add/edit form is modal, like nvim. It opens in **NORMAL** mode:
+
+| Key | Action |
+|---|---|
+| `j` / `k` | move between fields |
+| `i` `a` `A` / `I` / `S` `cc` | insert at end / at start / clear field and insert |
+| `Esc` | back to NORMAL |
+| `Space` | toggle secret (on the Secret field) |
+| `Enter` / `:w` | save |
+| `q` / `:q` / `:q!` | cancel (`:q!` discards unsaved changes) |
+
 ## Vault file
 
 `~/.config/vaultui/vault.yaml` (the previous version is kept as `vault.yaml.bak`):

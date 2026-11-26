@@ -51,6 +51,8 @@ func (h *harness) keys(ks ...string) tea.Cmd {
 			msg = tea.KeyMsg{Type: tea.KeyCtrlS}
 		case "ctrl+d":
 			msg = tea.KeyMsg{Type: tea.KeyCtrlD}
+		case "space":
+			msg = tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
 		default:
 			msg = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
 		}
@@ -168,19 +170,20 @@ func TestDeleteNeedsConfirm(t *testing.T) {
 
 func TestAddSecretViaForm(t *testing.T) {
 	h := newHarness(t)
-	if !strings.Contains(h.m.View(), "press a to add") && !strings.Contains(h.m.View(), "Press a to add") {
+	if !strings.Contains(h.m.View(), "Press") || !strings.Contains(h.m.View(), "to add one") {
 		t.Fatal("empty state hint missing")
 	}
-	h.keys("a")
+	h.keys("a") // opens in NORMAL on the Name field
+	h.keys("i")
 	h.typeText("token")
-	h.keys("tab")
+	h.keys("esc", "k", "i") // up to Group
 	h.typeText("stg")
-	h.keys("tab")
+	h.keys("esc", "j", "j", "i") // down to Value
 	h.typeText("s3cr3t")
-	if strings.Contains(h.m.View(), "s3cr3t") == false {
+	if !strings.Contains(h.m.View(), "s3cr3t") {
 		t.Fatal("value visible while not secret")
 	}
-	h.keys("ctrl+s")
+	h.keys("esc", "j", "space") // Secret field, toggle
 	if strings.Contains(h.m.View(), "s3cr3t") {
 		t.Fatal("value must be hidden once marked secret")
 	}
@@ -189,13 +192,71 @@ func TestAddSecretViaForm(t *testing.T) {
 	if err != nil || e.Value != "s3cr3t" || e.Group != "stg" || !e.Secret {
 		t.Fatalf("got %+v %v", e, err)
 	}
+	if h.m.mode != modeList {
+		t.Fatal("save should return to the list")
+	}
+}
+
+func TestFormStartsInNormalMode(t *testing.T) {
+	h := newHarness(t, sample...)
+	h.keys("j", "e") // edit rg
+	if h.m.form.insert {
+		t.Fatal("form must open in NORMAL mode")
+	}
+	h.keys("j", "k", "k", "j") // j/k move between fields, never typed
+	if got := h.m.form.inputs[fName].Value(); got != "rg" {
+		t.Fatalf("j/k must not edit the field, name=%q", got)
+	}
+	if h.m.form.focus != fName {
+		t.Fatalf("focus=%d", h.m.form.focus)
+	}
+	if !strings.Contains(h.m.View(), "NORMAL") {
+		t.Fatal("statusline should show NORMAL")
+	}
+	h.keys("i")
+	if !strings.Contains(h.m.View(), "INSERT") {
+		t.Fatal("statusline should show INSERT")
+	}
+	h.typeText("jk")
+	if got := h.m.form.inputs[fName].Value(); got != "rgjk" {
+		t.Fatalf("in INSERT j/k are typed, name=%q", got)
+	}
+}
+
+func TestFormQuitCommands(t *testing.T) {
+	h := newHarness(t, sample...)
+	h.keys("j", "e", "A")
+	h.typeText("-x")
+	h.keys("esc", "q")
+	if h.m.mode != modeForm || !strings.Contains(h.m.View(), "Unsaved changes") {
+		t.Fatal("q with changes should warn and stay")
+	}
+	h.keys(":", "q", "!", "enter")
+	if h.m.mode != modeList {
+		t.Fatal(":q! should discard")
+	}
+	if _, err := h.m.v.Get("rg"); err != nil {
+		t.Fatal("discarded edit must not be saved")
+	}
+
+	h.keys("e", "S")
+	h.typeText("renamed")
+	h.keys("esc", ":", "w", "enter")
+	if _, err := h.m.v.Get("renamed"); err != nil || h.m.mode != modeList {
+		t.Fatal(":w should save and close")
+	}
+
+	h.keys("e", "q")
+	if h.m.mode != modeList {
+		t.Fatal("q without changes should close")
+	}
 }
 
 func TestFormRejectsDuplicate(t *testing.T) {
 	h := newHarness(t, sample...)
-	h.keys("a")
+	h.keys("a", "i")
 	h.typeText("RG")
-	h.keys("enter")
+	h.keys("esc", "enter")
 	if h.m.mode != modeForm || !strings.Contains(h.m.View(), "duplicate") {
 		t.Fatal("duplicate name should keep the form open with an error")
 	}
@@ -203,14 +264,25 @@ func TestFormRejectsDuplicate(t *testing.T) {
 
 func TestEditRenames(t *testing.T) {
 	h := newHarness(t, sample...)
-	h.keys("j", "e") // rg
+	h.keys("j", "e", "A") // rg, append to name
 	h.typeText("-new")
-	h.keys("enter")
+	h.keys("esc", "enter")
 	if _, err := h.m.v.Get("rg-new"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.m.v.Get("rg"); err == nil {
 		t.Fatal("old name should be gone")
+	}
+}
+
+func TestGroupColumn(t *testing.T) {
+	h := newHarness(t, sample...)
+	v := h.m.View()
+	if !strings.Contains(v, "GROUP") || !strings.Contains(v, "NAME") || !strings.Contains(v, "VALUE") {
+		t.Fatal("table should have GROUP, NAME and VALUE columns")
+	}
+	if strings.Contains(v, "prod · aks-prod") {
+		t.Fatal("group should no longer be a prefix of the name")
 	}
 }
 

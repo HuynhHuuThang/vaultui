@@ -3,6 +3,7 @@ package tui
 
 import (
 	"fmt"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 
 	"vaultui/internal/vault"
@@ -59,19 +61,31 @@ type Model struct {
 	CopiedOnQuit string
 }
 
+// form is a small modal editor: NORMAL mode moves between fields, INSERT mode
+// edits the focused field, ":" opens a command line (:w, :q, :q!).
 type form struct {
 	oldName string // "" when adding
+	orig    vault.Entry
 	inputs  [3]textinput.Model
 	secret  bool
-	focus   int // 0 name, 1 group, 2 value, 3 secret toggle
-	err     string
+	focus   int
+	insert  bool
+	pending string // "g" or "c"
+
+	cmdActive bool
+	cmdBuf    string
+
+	msg    string
+	msgErr bool
 }
 
+// Form fields, in the same order as the table columns.
 const (
-	fName = iota
-	fGroup
+	fGroup = iota
+	fName
 	fValue
 	fSecret
+	numFields
 )
 
 type statusClearMsg struct{ seq int }
@@ -87,7 +101,7 @@ type editorDoneMsg struct {
 func New(v *vault.Vault, deps Deps) *Model {
 	f := textinput.New()
 	f.Prompt = "/"
-	f.Placeholder = "filter by name or group"
+	f.Placeholder = "filter by group or name"
 	m := &Model{v: v, deps: deps, filter: f, revealed: map[string]bool{}, width: 80, height: 24}
 	m.refilter("")
 	return m
@@ -95,7 +109,7 @@ func New(v *vault.Vault, deps Deps) *Model {
 
 func (m *Model) Init() tea.Cmd { return nil }
 
-// ---------------------------------------------------------------- update
+// ================================================================ update
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -202,7 +216,6 @@ func (m *Model) updateList(msg tea.KeyMsg) tea.Cmd {
 		}
 	case "a":
 		m.openForm(vault.Entry{}, "")
-		return m.form.inputs[fName].Focus()
 	case "e":
 		e, ok := m.selected()
 		if !ok {
@@ -212,7 +225,6 @@ func (m *Model) updateList(msg tea.KeyMsg) tea.Cmd {
 			return m.openEditor(e)
 		}
 		m.openForm(e, e.Name)
-		return m.form.inputs[fName].Focus()
 	case "E":
 		if e, ok := m.selected(); ok {
 			return m.openEditor(e)
@@ -267,14 +279,12 @@ func (m *Model) updateConfirm(msg tea.KeyMsg) tea.Cmd {
 	return m.setStatus("Deleted: "+e.Name, false)
 }
 
-// ---------------------------------------------------------------- form
+// ================================================================ form
 
 func (m *Model) openForm(e vault.Entry, oldName string) {
-	var f form
-	f.oldName = oldName
-	f.secret = e.Secret
-	placeholders := [3]string{"e.g. aks-prod", "optional, e.g. prod", "value (may be empty)"}
-	values := [3]string{e.Name, e.Group, e.Value}
+	f := form{oldName: oldName, orig: e, secret: e.Secret}
+	placeholders := [3]string{"optional, e.g. prod", "e.g. aks-prod", "value (may be empty)"}
+	values := [3]string{e.Group, e.Name, e.Value}
 	for i := range f.inputs {
 		in := textinput.New()
 		in.Prompt = ""
@@ -283,6 +293,7 @@ func (m *Model) openForm(e vault.Entry, oldName string) {
 		f.inputs[i] = in
 	}
 	f.inputs[fValue].EchoCharacter = '*'
+	f.focus = fName // start on the one required field, for add and edit alike
 	m.form = f
 	m.applySecretEcho()
 	m.mode = modeForm
@@ -296,59 +307,184 @@ func (m *Model) applySecretEcho() {
 	}
 }
 
-func (m *Model) focusForm(i int) tea.Cmd {
-	m.form.focus = (i + 4) % 4
-	var cmd tea.Cmd
-	for j := range m.form.inputs {
-		if j == m.form.focus {
-			cmd = m.form.inputs[j].Focus()
-		} else {
-			m.form.inputs[j].Blur()
-		}
-	}
-	return cmd
-}
-
-func (m *Model) updateForm(msg tea.KeyMsg) tea.Cmd {
-	switch msg.String() {
-	case "esc", "ctrl+c":
-		m.mode = modeList
-		return nil
-	case "tab", "down":
-		return m.focusForm(m.form.focus + 1)
-	case "shift+tab", "up":
-		return m.focusForm(m.form.focus - 1)
-	case "ctrl+s":
-		m.form.secret = !m.form.secret
-		m.applySecretEcho()
-		return nil
-	case " ":
-		if m.form.focus == fSecret {
-			m.form.secret = !m.form.secret
-			m.applySecretEcho()
-			return nil
-		}
-	case "enter":
-		return m.submitForm()
-	}
-	if m.form.focus == fSecret {
-		return nil
-	}
-	var cmd tea.Cmd
-	m.form.inputs[m.form.focus], cmd = m.form.inputs[m.form.focus].Update(msg)
-	m.form.err = ""
-	return cmd
-}
-
-func (m *Model) submitForm() tea.Cmd {
-	e := vault.Entry{
-		Name:   m.form.inputs[fName].Value(),
+func (m *Model) formEntry() vault.Entry {
+	return vault.Entry{
 		Group:  m.form.inputs[fGroup].Value(),
+		Name:   m.form.inputs[fName].Value(),
 		Value:  m.form.inputs[fValue].Value(),
 		Secret: m.form.secret,
 	}
+}
+
+func (m *Model) formDirty() bool { return m.formEntry() != m.form.orig }
+
+// focusField moves to field i; in INSERT mode the new field gets the cursor.
+func (m *Model) focusField(i int) tea.Cmd {
+	f := &m.form
+	if i < 0 {
+		i = 0
+	}
+	if i >= numFields {
+		i = numFields - 1
+	}
+	f.focus = i
+	if i == fSecret {
+		f.insert = false
+	}
+	var cmd tea.Cmd
+	for j := range f.inputs {
+		if f.insert && j == i {
+			cmd = f.inputs[j].Focus()
+		} else {
+			f.inputs[j].Blur()
+		}
+	}
+	return cmd
+}
+
+func (m *Model) startInsert(where string) tea.Cmd {
+	f := &m.form
+	if f.focus == fSecret {
+		f.msg, f.msgErr = "space toggles secret", false
+		return nil
+	}
+	f.insert = true
+	f.msg = ""
+	in := &f.inputs[f.focus]
+	switch where {
+	case "start":
+		in.CursorStart()
+	case "clear":
+		in.SetValue("")
+	default:
+		in.CursorEnd()
+	}
+	return m.focusField(f.focus)
+}
+
+func (m *Model) toggleSecret() {
+	m.form.secret = !m.form.secret
+	m.applySecretEcho()
+}
+
+func (m *Model) updateForm(msg tea.KeyMsg) tea.Cmd {
+	f := &m.form
+	if f.cmdActive {
+		return m.updateFormCmdline(msg)
+	}
+	if f.insert {
+		return m.updateFormInsert(msg)
+	}
+
+	key := msg.String()
+	pending := f.pending
+	f.pending = ""
+	switch {
+	case pending == "g" && key == "g":
+		return m.focusField(0)
+	case pending == "c" && key == "c":
+		return m.startInsert("clear")
+	}
+
+	switch key {
+	case "j", "down":
+		return m.focusField(f.focus + 1)
+	case "k", "up":
+		return m.focusField(f.focus - 1)
+	case "tab":
+		return m.focusField((f.focus + 1) % numFields)
+	case "shift+tab":
+		return m.focusField((f.focus + numFields - 1) % numFields)
+	case "G":
+		return m.focusField(numFields - 1)
+	case "g", "c":
+		f.pending = key
+	case "i", "a", "A":
+		return m.startInsert("end")
+	case "I":
+		return m.startInsert("start")
+	case "S":
+		return m.startInsert("clear")
+	case " ", "x":
+		if f.focus == fSecret {
+			m.toggleSecret()
+		}
+	case "enter":
+		return m.submitForm()
+	case ":":
+		f.cmdActive, f.cmdBuf, f.msg = true, "", ""
+	case "q":
+		m.closeForm(false)
+	case "ctrl+c":
+		m.closeForm(true)
+	}
+	return nil
+}
+
+func (m *Model) updateFormInsert(msg tea.KeyMsg) tea.Cmd {
+	f := &m.form
+	switch msg.String() {
+	case "esc", "enter", "ctrl+c", "ctrl+[":
+		f.insert = false
+		return m.focusField(f.focus)
+	case "tab":
+		return m.focusField(f.focus + 1)
+	case "shift+tab":
+		return m.focusField(f.focus - 1)
+	}
+	var cmd tea.Cmd
+	f.inputs[f.focus], cmd = f.inputs[f.focus].Update(msg)
+	f.msg = ""
+	return cmd
+}
+
+func (m *Model) updateFormCmdline(msg tea.KeyMsg) tea.Cmd {
+	f := &m.form
+	switch msg.String() {
+	case "esc", "ctrl+c":
+		f.cmdActive = false
+		return nil
+	case "backspace":
+		if f.cmdBuf == "" {
+			f.cmdActive = false
+		} else {
+			r := []rune(f.cmdBuf)
+			f.cmdBuf = string(r[:len(r)-1])
+		}
+		return nil
+	case "enter":
+		f.cmdActive = false
+		switch strings.TrimSpace(f.cmdBuf) {
+		case "w", "wq", "x":
+			return m.submitForm()
+		case "q":
+			m.closeForm(false)
+		case "q!":
+			m.closeForm(true)
+		default:
+			f.msg, f.msgErr = "Not a command: "+f.cmdBuf+"  (use :w, :q, :q!)", true
+		}
+		return nil
+	}
+	if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
+		f.cmdBuf += string(msg.Runes)
+	}
+	return nil
+}
+
+func (m *Model) closeForm(force bool) {
+	if !force && m.formDirty() {
+		m.form.msg, m.form.msgErr = "Unsaved changes: :w to save, :q! to discard", true
+		return
+	}
+	m.mode = modeList
+}
+
+func (m *Model) submitForm() tea.Cmd {
+	e := m.formEntry()
 	if strings.TrimSpace(e.Name) == "" {
-		m.form.err = "name is required"
+		m.form.msg, m.form.msgErr = "Name is required", true
+		m.focusField(fName)
 		return nil
 	}
 	var err error
@@ -358,7 +494,7 @@ func (m *Model) submitForm() tea.Cmd {
 		err = m.v.Update(m.form.oldName, e)
 	}
 	if err != nil {
-		m.form.err = err.Error()
+		m.form.msg, m.form.msgErr = err.Error(), true
 		return nil
 	}
 	m.mode = modeList
@@ -366,7 +502,7 @@ func (m *Model) submitForm() tea.Cmd {
 	return m.setStatus("Saved: "+strings.TrimSpace(e.Name), false)
 }
 
-// ---------------------------------------------------------------- editor
+// ================================================================ editor
 
 func (m *Model) openEditor(e vault.Entry) tea.Cmd {
 	data, err := vault.MarshalEntry(e)
@@ -413,7 +549,7 @@ func (m *Model) finishEditor(msg editorDoneMsg) tea.Cmd {
 	return m.setStatus("Saved: "+e.Name, false)
 }
 
-// ---------------------------------------------------------------- helpers
+// ================================================================ helpers
 
 func (m *Model) setStatus(s string, isErr bool) tea.Cmd {
 	m.status, m.statusErr = s, isErr
@@ -488,13 +624,17 @@ func (m *Model) moveTo(i int) {
 	m.clampScroll()
 }
 
-func (m *Model) rows() int {
-	r := m.height - 4 // title, column header, blank, footer
-	if r < 1 {
-		r = 1
+// Layout: box top, table header, separator, rows..., box bottom, statusline,
+// command line.
+func (m *Model) boxInnerHeight() int {
+	h := m.height - 4
+	if h < 3 {
+		h = 3
 	}
-	return r
+	return h
 }
+
+func (m *Model) rows() int { return m.boxInnerHeight() - 2 }
 
 func (m *Model) clampScroll() {
 	r := m.rows()
@@ -512,182 +652,320 @@ func (m *Model) clampScroll() {
 	}
 }
 
-// ---------------------------------------------------------------- view
+// ================================================================ view
+//
+// Only ANSI colors 0-15 are used for text, so the UI follows your terminal
+// theme; the selection/statusline backgrounds adapt to light or dark themes.
 
 var (
-	titleStyle  = lipgloss.NewStyle().Bold(true)
-	headerStyle = lipgloss.NewStyle().Bold(true).Underline(true)
-	dimStyle    = lipgloss.NewStyle().Faint(true)
-	selStyle    = lipgloss.NewStyle().Reverse(true)
-	okStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
-	errStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
+	cAccent   = lipgloss.Color("6")
+	cBorder   = lipgloss.Color("8")
+	cSecret   = lipgloss.Color("5")
+	cRevealed = lipgloss.Color("3")
+	cOK       = lipgloss.Color("2")
+	cErr      = lipgloss.Color("1")
+	cSelBg    = lipgloss.AdaptiveColor{Light: "254", Dark: "237"}
+	cBarBg    = lipgloss.AdaptiveColor{Light: "253", Dark: "236"}
+
+	groupPalette = []lipgloss.Color{"4", "2", "3", "5", "6", "12", "10", "11", "13", "14"}
+
+	sBorder = lipgloss.NewStyle().Foreground(cBorder)
+	sTitle  = lipgloss.NewStyle().Foreground(cAccent).Bold(true)
+	sHeader = lipgloss.NewStyle().Foreground(cAccent).Bold(true)
+	sDim    = lipgloss.NewStyle().Faint(true)
+	sOK     = lipgloss.NewStyle().Foreground(cOK)
+	sErr    = lipgloss.NewStyle().Foreground(cErr).Bold(true)
+	sKey    = lipgloss.NewStyle().Foreground(cAccent).Bold(true)
 )
 
+func groupColor(g string) lipgloss.Color {
+	h := fnv.New32a()
+	h.Write([]byte(strings.ToLower(g)))
+	return groupPalette[h.Sum32()%uint32(len(groupPalette))]
+}
+
 func (m *Model) View() string {
+	var title, right string
+	var body []string
 	switch m.mode {
 	case modeForm:
-		return m.viewForm()
+		title, body = m.formTitle(), m.formBody()
 	case modeHelp:
-		return helpText
+		title, body = "help", m.helpBody()
+	default:
+		title = "vaultui"
+		right = sDim.Render(fmt.Sprintf("%d entries", len(m.v.Entries)))
+		if m.filter.Value() != "" {
+			right = sDim.Render(fmt.Sprintf("%d of %d", len(m.visible), len(m.v.Entries)))
+		}
+		body = m.listBody()
 	}
-	return m.viewList()
+	return m.box(title, right, body) + "\n" + m.statusline() + "\n" + m.cmdline()
 }
 
-func (m *Model) displayValue(e vault.Entry) string {
-	if e.Secret && !m.revealed[strings.ToLower(e.Name)] {
-		return mask
+func (m *Model) innerWidth() int {
+	w := m.width - 2
+	if w < 30 {
+		w = 30
 	}
-	if first, _, multi := strings.Cut(e.Value, "\n"); multi {
-		return first + " ↵"
-	}
-	return e.Value
+	return w
 }
 
-func tag(e vault.Entry) string {
-	if e.Group == "" {
-		return ""
+// fit truncates or pads an ANSI string to exactly w cells.
+func fit(s string, w int) string {
+	if ansi.StringWidth(s) > w {
+		s = ansi.Truncate(s, w, "…")
 	}
-	return e.Group + " · "
+	return s + strings.Repeat(" ", max(0, w-ansi.StringWidth(s)))
 }
 
-func (m *Model) viewList() string {
+func (m *Model) box(title, right string, body []string) string {
+	w := m.innerWidth()
+	left := sBorder.Render("╭─ ") + sTitle.Render(title) + " "
+	rt := sBorder.Render("─╮")
+	if right != "" {
+		rt = " " + right + " " + rt
+	}
+	fill := w + 2 - ansi.StringWidth(left) - ansi.StringWidth(rt)
 	var b strings.Builder
-	w := m.width
-
-	title := titleStyle.Render("vaultui") + dimStyle.Render(fmt.Sprintf("  %d entries", len(m.v.Entries)))
-	if m.mode == modeFilter || m.filter.Value() != "" {
-		title += "   " + m.filter.View()
-	}
-	b.WriteString(title + "\n")
-
-	nameW := 4
-	for _, i := range m.visible {
-		e := m.v.Entries[i]
-		if n := runewidth.StringWidth(tag(e) + e.Name); n > nameW {
-			nameW = n
+	b.WriteString(left + sBorder.Render(strings.Repeat("─", max(0, fill))) + rt + "\n")
+	side := sBorder.Render("│")
+	for i := 0; i < m.boxInnerHeight(); i++ {
+		line := ""
+		if i < len(body) {
+			line = body[i]
 		}
+		b.WriteString(side + fit(line, w) + side + "\n")
 	}
-	if lim := w * 45 / 100; nameW > lim {
-		nameW = lim
-	}
-	if nameW < 4 {
-		nameW = 4
-	}
-	valW := w - nameW - 4 // "  " marker + "  " gap
-	if valW < 4 {
-		valW = 4
-	}
-
-	b.WriteString("  " + headerStyle.Render(runewidth.FillRight("NAME", nameW)) + "  " + headerStyle.Render("VALUE") + "\n")
-
-	if len(m.v.Entries) == 0 {
-		b.WriteString(dimStyle.Render("  No entries yet. Press a to add one, ? for help.") + "\n")
-	} else if len(m.visible) == 0 {
-		b.WriteString(dimStyle.Render("  No matches.") + "\n")
-	}
-
-	end := m.offset + m.rows()
-	if end > len(m.visible) {
-		end = len(m.visible)
-	}
-	for vi := m.offset; vi < end; vi++ {
-		e := m.v.Entries[m.visible[vi]]
-		t := tag(e)
-		name := runewidth.Truncate(t+e.Name, nameW, "…")
-		val := runewidth.Truncate(m.displayValue(e), valW, "…")
-		if vi == m.cursor {
-			line := "> " + runewidth.FillRight(name, nameW) + "  " + runewidth.FillRight(val, valW)
-			b.WriteString(selStyle.Render(line) + "\n")
-			continue
-		}
-		var nameCell string
-		if t != "" && strings.HasPrefix(name, t) {
-			nameCell = dimStyle.Render(t) + name[len(t):]
-		} else if t != "" {
-			nameCell = dimStyle.Render(name)
-		} else {
-			nameCell = name
-		}
-		pad := strings.Repeat(" ", max(0, nameW-runewidth.StringWidth(name)))
-		b.WriteString("  " + nameCell + pad + "  " + val + "\n")
-	}
-
-	// pad so the footer stays at the bottom
-	shown := end - m.offset
-	if len(m.visible) == 0 {
-		shown = 1
-	}
-	for i := shown; i < m.rows(); i++ {
-		b.WriteString("\n")
-	}
-	b.WriteString(m.footer())
+	b.WriteString(sBorder.Render("╰" + strings.Repeat("─", w) + "╯"))
 	return b.String()
 }
 
-func (m *Model) footer() string {
+func (m *Model) columnWidths() (groupW, nameW, valW int) {
+	avail := m.innerWidth() - 2 - 4 - 1 // bar, two gaps, right pad
+	groupW, nameW = runewidth.StringWidth("GROUP"), runewidth.StringWidth("NAME")
+	for _, e := range m.v.Entries {
+		groupW = max(groupW, runewidth.StringWidth(e.Group))
+		nameW = max(nameW, runewidth.StringWidth(e.Name))
+	}
+	groupW = min(groupW, max(5, avail*22/100))
+	nameW = min(nameW, max(4, avail*38/100))
+	valW = max(4, avail-groupW-nameW)
+	return
+}
+
+func cell(s string, w int) string {
+	return runewidth.FillRight(runewidth.Truncate(s, w, "…"), w)
+}
+
+func (m *Model) listBody() []string {
+	gw, nw, vw := m.columnWidths()
+	lines := []string{
+		"  " + sHeader.Render(cell("GROUP", gw)) + "  " + sHeader.Render(cell("NAME", nw)) + "  " + sHeader.Render("VALUE"),
+		sBorder.Render(" " + strings.Repeat("─", m.innerWidth()-2)),
+	}
+	if len(m.v.Entries) == 0 {
+		return append(lines, "", "  "+sDim.Render("No entries yet.")+" Press "+sKey.Render("a")+" to add one, "+sKey.Render("?")+" for help.")
+	}
+	if len(m.visible) == 0 {
+		return append(lines, "", "  "+sDim.Render("No matches for ")+"/"+m.filter.Value())
+	}
+	end := min(m.offset+m.rows(), len(m.visible))
+	for vi := m.offset; vi < end; vi++ {
+		lines = append(lines, m.row(m.v.Entries[m.visible[vi]], vi == m.cursor, gw, nw, vw))
+	}
+	return lines
+}
+
+func (m *Model) row(e vault.Entry, sel bool, gw, nw, vw int) string {
+	base := lipgloss.NewStyle()
+	if sel {
+		base = base.Background(cSelBg)
+	}
+	bar := base.Render("  ")
+	if sel {
+		bar = base.Foreground(cAccent).Bold(true).Render("▌") + base.Render(" ")
+	}
+	gap := base.Render("  ")
+
+	group := base.Foreground(groupColor(e.Group)).Render(cell(e.Group, gw))
+	if e.Group == "" {
+		group = base.Faint(true).Render(cell("-", gw))
+	}
+
+	nameStyle := base
+	if sel {
+		nameStyle = nameStyle.Bold(true)
+	}
+	name := nameStyle.Render(cell(e.Name, nw))
+
+	valStyle := base
+	val := e.Value
+	switch {
+	case e.Secret && !m.revealed[strings.ToLower(e.Name)]:
+		val, valStyle = mask, base.Foreground(cSecret)
+	case e.Secret:
+		valStyle = base.Foreground(cRevealed)
+	}
+	if first, _, multi := strings.Cut(val, "\n"); multi {
+		val = first + " ↵"
+	}
+	return bar + group + gap + name + gap + valStyle.Render(cell(val, vw)) + base.Render(" ")
+}
+
+func (m *Model) modeLabel() (string, lipgloss.TerminalColor) {
+	switch m.mode {
+	case modeFilter:
+		return "FILTER", lipgloss.Color("3")
+	case modeConfirmDelete:
+		return "DELETE", lipgloss.Color("1")
+	case modeHelp:
+		return "HELP", lipgloss.Color("5")
+	case modeForm:
+		switch {
+		case m.form.cmdActive:
+			return "COMMAND", lipgloss.Color("5")
+		case m.form.insert:
+			return "INSERT", lipgloss.Color("2")
+		}
+	}
+	return "NORMAL", lipgloss.Color("4")
+}
+
+func (m *Model) statusline() string {
+	label, color := m.modeLabel()
+	pill := lipgloss.NewStyle().Background(color).Foreground(lipgloss.Color("0")).Bold(true).Render(" " + label + " ")
+	bar := lipgloss.NewStyle().Background(cBarBg)
+
+	path := m.v.Path
+	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(path, home) {
+		path = "~" + strings.TrimPrefix(path, home)
+	}
+	pos := "0/0"
+	if len(m.visible) > 0 {
+		pos = fmt.Sprintf("%d/%d", m.cursor+1, len(m.visible))
+	}
+	if m.mode == modeForm {
+		pos = fmt.Sprintf("field %d/%d", m.form.focus+1, numFields)
+	}
+	right := bar.Render(" ? help ") + lipgloss.NewStyle().Background(color).Foreground(lipgloss.Color("0")).Render(" "+pos+" ")
+
+	room := m.width - ansi.StringWidth(pill) - ansi.StringWidth(right) - 2
+	mid := bar.Render(" " + ansi.Truncate(path, max(0, room), "…"))
+	fill := m.width - ansi.StringWidth(pill) - ansi.StringWidth(mid) - ansi.StringWidth(right)
+	return pill + mid + bar.Render(strings.Repeat(" ", max(0, fill))) + right
+}
+
+func hints(pairs ...string) string {
+	parts := make([]string, 0, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		parts = append(parts, sKey.Render(pairs[i])+" "+sDim.Render(pairs[i+1]))
+	}
+	return " " + strings.Join(parts, sDim.Render("  ·  "))
+}
+
+func (m *Model) cmdline() string {
 	switch {
 	case m.mode == modeConfirmDelete:
-		return errStyle.Render(fmt.Sprintf("Delete %q? y/N", m.selectedName()))
+		return sErr.Render(fmt.Sprintf(" Delete %q? ", m.selectedName())) + sDim.Render("y/N")
 	case m.mode == modeFilter:
-		return dimStyle.Render("type to filter · enter keep · esc clear")
-	case m.status != "" && m.statusErr:
-		return errStyle.Render(m.status)
-	case m.status != "":
-		return okStyle.Render("✓ " + m.status)
-	}
-	return dimStyle.Render("j/k move · y copy · ⏎ copy+quit · / filter · a add · e edit · dd delete · ? help · q quit")
-}
-
-func (m *Model) viewForm() string {
-	f := m.form
-	var b strings.Builder
-	title := "Add entry"
-	if f.oldName != "" {
-		title = "Edit entry: " + f.oldName
-	}
-	b.WriteString(titleStyle.Render(title) + "\n\n")
-	labels := [3]string{"Name", "Group", "Value"}
-	for i, l := range labels {
-		marker := "  "
-		if f.focus == i {
-			marker = "> "
+		return " " + m.filter.View()
+	case m.mode == modeForm:
+		f := m.form
+		switch {
+		case f.cmdActive:
+			return " :" + f.cmdBuf + lipgloss.NewStyle().Reverse(true).Render(" ")
+		case f.msg != "" && f.msgErr:
+			return " " + sErr.Render(f.msg)
+		case f.msg != "":
+			return " " + sDim.Render(f.msg)
+		case f.insert:
+			return hints("esc", "normal", "tab", "next field", "⏎", "done")
 		}
-		b.WriteString(marker + runewidth.FillRight(l, 8) + f.inputs[i].View() + "\n")
+		return hints("j/k", "move", "i", "insert", "space", "toggle secret", "⏎ :w", "save", ":q", "cancel")
+	case m.status != "" && m.statusErr:
+		return " " + sErr.Render(m.status)
+	case m.status != "":
+		return " " + sOK.Render("✓ "+m.status)
+	case m.filter.Value() != "":
+		return " " + sKey.Render("/") + m.filter.Value() + sDim.Render("   esc clear")
+	case m.mode == modeHelp:
+		return hints("any key", "back")
 	}
-	box := "[ ]"
-	if f.secret {
-		box = "[x]"
-	}
-	marker := "  "
-	if f.focus == fSecret {
-		marker = "> "
-	}
-	b.WriteString(marker + runewidth.FillRight("Secret", 8) + box + dimStyle.Render("  (shown as **** in the list)") + "\n\n")
-	b.WriteString(dimStyle.Render("tab/↑↓ move · space or ctrl+s toggle secret · enter save · esc cancel") + "\n")
-	if f.err != "" {
-		b.WriteString(errStyle.Render(f.err) + "\n")
-	}
-	return b.String()
+	return hints("y", "copy", "⏎", "copy+quit", "/", "filter", "a", "add", "e", "edit", "dd", "delete", "q", "quit")
 }
 
-const helpText = `vaultui keys
+func (m *Model) formTitle() string {
+	if m.form.oldName == "" {
+		return "add entry"
+	}
+	return "edit · " + m.form.oldName
+}
 
-  j / k, ↓ / ↑     move down / up
-  gg / G           go to top / bottom
-  ctrl+d / ctrl+u  half page down / up
-  /                filter by name or group (enter keep, esc clear)
+func (m *Model) formBody() []string {
+	f := &m.form
+	inputW := m.innerWidth() - 14
+	labels := [numFields]string{"Group", "Name", "Value", "Secret"}
+	lines := []string{""}
+	for i, l := range labels {
+		marker, label := "   ", sDim.Render(runewidth.FillRight(l, 9))
+		if f.focus == i {
+			marker = sKey.Render(" ▌ ")
+			label = sKey.Render(runewidth.FillRight(l, 9))
+		}
+		var val string
+		if i == fSecret {
+			if f.secret {
+				val = lipgloss.NewStyle().Foreground(cSecret).Bold(true).Render("[x]") + " yes, show as **** in the list"
+			} else {
+				val = sDim.Render("[ ] no")
+			}
+		} else {
+			f.inputs[i].Width = inputW
+			val = f.inputs[i].View()
+		}
+		lines = append(lines, marker+label+val, "")
+	}
+	return lines
+}
 
-  y                copy value, stay open
-  enter            copy value and quit
-  Y                copy key name
-  v                show / hide a secret
-
-  a                add entry
-  e                edit entry in a form (multi-line values open $EDITOR)
-  E                edit entry in $EDITOR
-  dd               delete entry (asks to confirm)
-
-  ?                this help
-  q / esc          quit (esc clears the filter first)
-
-press any key to go back`
+func (m *Model) helpBody() []string {
+	sections := []struct {
+		title string
+		keys  [][2]string
+	}{
+		{"Move", [][2]string{{"j / k", "down / up"}, {"gg / G", "top / bottom"}, {"ctrl+d / ctrl+u", "half page"}, {"/", "filter by group or name (⏎ keep, esc clear)"}}},
+		{"Copy", [][2]string{{"y", "copy value, stay open"}, {"⏎", "copy value and quit"}, {"Y", "copy name"}, {"v", "show / hide a secret"}}},
+		{"Change", [][2]string{{"a", "add entry"}, {"e", "edit entry (multi-line values open $EDITOR)"}, {"E", "edit entry in $EDITOR"}, {"dd", "delete entry"}}},
+		{"In the form", [][2]string{{"j / k", "move between fields"}, {"i a A I", "insert (S or cc clears the field)"}, {"esc", "back to normal"}, {"space", "toggle secret"}, {"⏎ / :w", "save"}, {"q / :q / :q!", "cancel (:q! discards changes)"}}},
+	}
+	render := func(from, to int) []string {
+		var out []string
+		for _, s := range sections[from:to] {
+			out = append(out, "  "+sHeader.Render(s.title))
+			for _, k := range s.keys {
+				out = append(out, "    "+sKey.Render(runewidth.FillRight(k[0], 14))+k[1])
+			}
+			out = append(out, "")
+		}
+		return out
+	}
+	if m.innerWidth() < 100 {
+		return append([]string{""}, render(0, len(sections))...)
+	}
+	// two columns side by side
+	left, right := render(0, 2), render(2, 4)
+	colW := m.innerWidth() / 2
+	lines := []string{""}
+	for i := 0; i < max(len(left), len(right)); i++ {
+		l, r := "", ""
+		if i < len(left) {
+			l = left[i]
+		}
+		if i < len(right) {
+			r = right[i]
+		}
+		lines = append(lines, fit(l, colW)+r)
+	}
+	return lines
+}
