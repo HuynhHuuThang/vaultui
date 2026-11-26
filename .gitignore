@@ -1,0 +1,8 @@
+/bin/
+
+# Never commit vault data. Your vault lives in ~/.config/vaultui/, not here,
+# but block any copy that lands in the repo by accident.
+vault.yaml
+vault.yaml.bak
+*.vault.yaml
+.vault-edit-*.yaml
