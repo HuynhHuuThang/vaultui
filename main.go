@@ -137,7 +137,7 @@ func isTerminal(w io.Writer) bool {
 }
 
 func runTUI(v *vault.Vault, stderr io.Writer) int {
-	m := tui.New(v, tui.Deps{Copy: sys.Copy, EditorCmd: sys.EditorCmd})
+	m := tui.New(v, tui.Deps{Copy: sys.Copy, Paste: sys.Paste, EditorCmd: sys.EditorCmd})
 	if _, err := tea.NewProgram(m, tea.WithAltScreen()).Run(); err != nil {
 		return fail(stderr, err)
 	}

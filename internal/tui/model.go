@@ -6,6 +6,8 @@ import (
 	"hash/fnv"
 	"os"
 	"os/exec"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,6 +35,7 @@ const mask = "****"
 // Deps are the side effects the model needs, injectable for tests.
 type Deps struct {
 	Copy      func(string) error
+	Paste     func() (string, error)
 	EditorCmd func(path string) *exec.Cmd
 }
 
@@ -57,6 +60,9 @@ type Model struct {
 
 	form form
 
+	// in-session undo/redo: snapshots of the entries before each change
+	undoStack, redoStack [][]vault.Entry
+
 	// CopiedOnQuit is the name copied by Enter just before quitting.
 	CopiedOnQuit string
 }
@@ -74,6 +80,8 @@ type form struct {
 
 	cmdActive bool
 	cmdBuf    string
+
+	sugIdx int // highlighted group suggestion
 
 	msg    string
 	msgErr bool
@@ -229,7 +237,104 @@ func (m *Model) updateList(msg tea.KeyMsg) tea.Cmd {
 		if e, ok := m.selected(); ok {
 			return m.openEditor(e)
 		}
+	case "p":
+		return m.pasteIntoSelected()
+	case "u":
+		return m.undo()
+	case "ctrl+r":
+		return m.redo()
 	}
+	return nil
+}
+
+// pasteIntoSelected replaces the selected entry's value with the clipboard.
+func (m *Model) pasteIntoSelected() tea.Cmd {
+	e, ok := m.selected()
+	if !ok {
+		return nil
+	}
+	s, err := m.readClipboard()
+	if err != nil {
+		return m.setStatus(err.Error(), true)
+	}
+	if s == e.Value {
+		return m.setStatus("Value is already the same as the clipboard", false)
+	}
+	next := e
+	next.Value = s
+	if err := m.mutate(func() error { return m.v.Update(e.Name, next) }); err != nil {
+		return m.setStatus(err.Error(), true)
+	}
+	m.refilter(e.Name)
+	return m.setStatus("Pasted into "+e.Name+"  (u to undo)", false)
+}
+
+func (m *Model) readClipboard() (string, error) {
+	if m.deps.Paste == nil {
+		return "", fmt.Errorf("paste is not available")
+	}
+	s, err := m.deps.Paste()
+	if err != nil {
+		return "", fmt.Errorf("paste failed: %w", err)
+	}
+	s = strings.TrimRight(s, "\r\n")
+	if s == "" {
+		return "", fmt.Errorf("Clipboard is empty")
+	}
+	return s, nil
+}
+
+// mutate runs a change to the vault and records an undo snapshot if it worked.
+func (m *Model) mutate(fn func() error) error {
+	snap := slices.Clone(m.v.Entries)
+	if err := fn(); err != nil {
+		return err
+	}
+	m.undoStack = append(m.undoStack, snap)
+	if len(m.undoStack) > 100 {
+		m.undoStack = m.undoStack[1:]
+	}
+	m.redoStack = nil
+	return nil
+}
+
+func (m *Model) undo() tea.Cmd {
+	if len(m.undoStack) == 0 {
+		return m.setStatus("Already at oldest change", true)
+	}
+	prev := m.undoStack[len(m.undoStack)-1]
+	if err := m.restore(prev); err != nil {
+		return m.setStatus(err.Error(), true)
+	}
+	m.undoStack = m.undoStack[:len(m.undoStack)-1]
+	return m.setStatus("Undone  (ctrl+r to redo)", false)
+}
+
+func (m *Model) redo() tea.Cmd {
+	if len(m.redoStack) == 0 {
+		return m.setStatus("Already at newest change", true)
+	}
+	next := m.redoStack[len(m.redoStack)-1]
+	cur := slices.Clone(m.v.Entries)
+	keep := m.selectedName()
+	if err := m.v.ReplaceAll(slices.Clone(next)); err != nil {
+		return m.setStatus(err.Error(), true)
+	}
+	m.redoStack = m.redoStack[:len(m.redoStack)-1]
+	m.undoStack = append(m.undoStack, cur)
+	m.refilter(keep)
+	return m.setStatus("Redone", false)
+}
+
+// restore puts back an undo snapshot and makes the current state redoable.
+func (m *Model) restore(snap []vault.Entry) error {
+	cur := slices.Clone(m.v.Entries)
+	keep := m.selectedName()
+	if err := m.v.ReplaceAll(slices.Clone(snap)); err != nil {
+		return err
+	}
+	m.redoStack = append(m.redoStack, cur)
+	m.refilter(keep)
 	return nil
 }
 
@@ -269,7 +374,7 @@ func (m *Model) updateConfirm(msg tea.KeyMsg) tea.Cmd {
 	if !ok {
 		return nil
 	}
-	if err := m.v.Delete(e.Name); err != nil {
+	if err := m.mutate(func() error { return m.v.Delete(e.Name) }); err != nil {
 		return m.setStatus(err.Error(), true)
 	}
 	delete(m.revealed, strings.ToLower(e.Name))
@@ -409,6 +514,8 @@ func (m *Model) updateForm(msg tea.KeyMsg) tea.Cmd {
 		if f.focus == fSecret {
 			m.toggleSecret()
 		}
+	case "p":
+		return m.pasteIntoField()
 	case "enter":
 		return m.submitForm()
 	case ":":
@@ -421,8 +528,50 @@ func (m *Model) updateForm(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+func (m *Model) pasteIntoField() tea.Cmd {
+	f := &m.form
+	if f.focus == fSecret {
+		return nil
+	}
+	s, err := m.readClipboard()
+	if err != nil {
+		f.msg, f.msgErr = err.Error(), true
+		return nil
+	}
+	if strings.ContainsAny(s, "\r\n") {
+		f.msg, f.msgErr = "Clipboard has several lines: use p in the list, or E to edit in $EDITOR", true
+		return nil
+	}
+	in := &f.inputs[f.focus]
+	in.SetValue(in.Value() + s)
+	in.CursorEnd()
+	f.sugIdx, f.msg = 0, ""
+	return nil
+}
+
 func (m *Model) updateFormInsert(msg tea.KeyMsg) tea.Cmd {
 	f := &m.form
+	if f.focus == fGroup {
+		if sugs := m.shownSuggestions(); len(sugs) > 0 {
+			idx := min(f.sugIdx, len(sugs)-1)
+			switch msg.String() {
+			case "ctrl+n", "down":
+				f.sugIdx = (idx + 1) % len(sugs)
+				return nil
+			case "ctrl+p", "up":
+				f.sugIdx = (idx + len(sugs) - 1) % len(sugs)
+				return nil
+			case "tab", "ctrl+y":
+				in := &f.inputs[fGroup]
+				if sugs[idx].name != in.Value() {
+					in.SetValue(sugs[idx].name)
+					in.CursorEnd()
+					f.sugIdx = 0
+					return nil
+				}
+			}
+		}
+	}
 	switch msg.String() {
 	case "esc", "enter", "ctrl+c", "ctrl+[":
 		f.insert = false
@@ -432,10 +581,100 @@ func (m *Model) updateFormInsert(msg tea.KeyMsg) tea.Cmd {
 	case "shift+tab":
 		return m.focusField(f.focus - 1)
 	}
+	before := f.inputs[f.focus].Value()
 	var cmd tea.Cmd
 	f.inputs[f.focus], cmd = f.inputs[f.focus].Update(msg)
+	if f.inputs[f.focus].Value() != before {
+		f.sugIdx = 0
+	}
 	f.msg = ""
 	return cmd
+}
+
+type groupSug struct {
+	name  string
+	count int
+}
+
+// groups returns the existing groups with their entry counts.
+func (m *Model) groups() []groupSug {
+	idx := map[string]int{}
+	var out []groupSug
+	for _, e := range m.v.Entries {
+		if e.Group == "" {
+			continue
+		}
+		k := strings.ToLower(e.Group)
+		if i, ok := idx[k]; ok {
+			out[i].count++
+			continue
+		}
+		idx[k] = len(out)
+		out = append(out, groupSug{e.Group, 1})
+	}
+	return out
+}
+
+// canonicalGroup reuses the spelling of an existing group that matches g
+// ignoring case, so "PROD" does not create a second "prod" group.
+func (m *Model) canonicalGroup(g string) string {
+	g = strings.TrimSpace(g)
+	for _, s := range m.groups() {
+		if strings.EqualFold(s.name, g) {
+			return s.name
+		}
+	}
+	return g
+}
+
+// groupSuggestions ranks existing groups against what is typed in the Group
+// field: prefix matches first, then substring, then fuzzy (subsequence).
+func (m *Model) groupSuggestions() []groupSug {
+	q := strings.ToLower(strings.TrimSpace(m.form.inputs[fGroup].Value()))
+	type ranked struct {
+		groupSug
+		tier int
+	}
+	var rs []ranked
+	for _, g := range m.groups() {
+		n := strings.ToLower(g.name)
+		switch {
+		case q == "" || strings.HasPrefix(n, q):
+			rs = append(rs, ranked{g, 0})
+		case strings.Contains(n, q):
+			rs = append(rs, ranked{g, 1})
+		case subsequence(n, q):
+			rs = append(rs, ranked{g, 2})
+		}
+	}
+	sort.SliceStable(rs, func(i, j int) bool {
+		if rs[i].tier != rs[j].tier {
+			return rs[i].tier < rs[j].tier
+		}
+		return strings.ToLower(rs[i].name) < strings.ToLower(rs[j].name)
+	})
+	out := make([]groupSug, 0, 6)
+	for _, r := range rs {
+		if len(out) == 6 {
+			break
+		}
+		out = append(out, r.groupSug)
+	}
+	return out
+}
+
+// shownSuggestions is the dropdown content: only while typing in the Group
+// field, and hidden when the field already holds the only match.
+func (m *Model) shownSuggestions() []groupSug {
+	f := &m.form
+	if m.mode != modeForm || !f.insert || f.focus != fGroup {
+		return nil
+	}
+	sugs := m.groupSuggestions()
+	if len(sugs) == 1 && sugs[0].name == f.inputs[fGroup].Value() {
+		return nil
+	}
+	return sugs
 }
 
 func (m *Model) updateFormCmdline(msg tea.KeyMsg) tea.Cmd {
@@ -487,12 +726,13 @@ func (m *Model) submitForm() tea.Cmd {
 		m.focusField(fName)
 		return nil
 	}
-	var err error
-	if m.form.oldName == "" {
-		err = m.v.Add(e)
-	} else {
-		err = m.v.Update(m.form.oldName, e)
-	}
+	e.Group = m.canonicalGroup(e.Group)
+	err := m.mutate(func() error {
+		if m.form.oldName == "" {
+			return m.v.Add(e)
+		}
+		return m.v.Update(m.form.oldName, e)
+	})
 	if err != nil {
 		m.form.msg, m.form.msgErr = err.Error(), true
 		return nil
@@ -542,7 +782,7 @@ func (m *Model) finishEditor(msg editorDoneMsg) tea.Cmd {
 	if err != nil {
 		return m.setStatus("Edit discarded: "+err.Error(), true)
 	}
-	if err := m.v.Update(msg.oldName, e); err != nil {
+	if err := m.mutate(func() error { return m.v.Update(msg.oldName, e) }); err != nil {
 		return m.setStatus("Edit discarded: "+err.Error(), true)
 	}
 	m.refilter(e.Name)
@@ -634,7 +874,16 @@ func (m *Model) boxInnerHeight() int {
 	return h
 }
 
-func (m *Model) rows() int { return m.boxInnerHeight() - 2 }
+// rows is how many entries fit: each takes a line plus a divider line, under a
+// title line, top border, header and header divider, with the statusline and
+// command line below.
+func (m *Model) rows() int {
+	r := (m.height - 6) / 2
+	if r < 1 {
+		r = 1
+	}
+	return r
+}
 
 func (m *Model) clampScroll() {
 	r := m.rows()
@@ -693,14 +942,15 @@ func (m *Model) View() string {
 	case modeHelp:
 		title, body = "help", m.helpBody()
 	default:
-		title = "vaultui"
-		right = sDim.Render(fmt.Sprintf("%d entries", len(m.v.Entries)))
-		if m.filter.Value() != "" {
-			right = sDim.Render(fmt.Sprintf("%d of %d", len(m.visible), len(m.v.Entries)))
-		}
-		body = m.listBody()
+		return m.listView() + "\n" + m.bottom()
 	}
-	return m.box(title, right, body) + "\n" + m.statusline() + "\n" + m.cmdline()
+	return m.box(title, right, body) + "\n" + m.bottom()
+}
+
+// bottom is the statusline and command line, cut to the terminal width so
+// they never wrap and push the table up.
+func (m *Model) bottom() string {
+	return ansi.Truncate(m.statusline(), m.width, "") + "\n" + ansi.Truncate(m.cmdline(), m.width, "…")
 }
 
 func (m *Model) innerWidth() int {
@@ -742,7 +992,7 @@ func (m *Model) box(title, right string, body []string) string {
 }
 
 func (m *Model) columnWidths() (groupW, nameW, valW int) {
-	avail := m.innerWidth() - 2 - 4 - 1 // bar, two gaps, right pad
+	avail := max(40, m.width) - 10 // 4 borders + 1 space either side of 3 cells
 	groupW, nameW = runewidth.StringWidth("GROUP"), runewidth.StringWidth("NAME")
 	for _, e := range m.v.Entries {
 		groupW = max(groupW, runewidth.StringWidth(e.Group))
@@ -758,23 +1008,72 @@ func cell(s string, w int) string {
 	return runewidth.FillRight(runewidth.Truncate(s, w, "…"), w)
 }
 
-func (m *Model) listBody() []string {
+// hline draws a table border line, e.g. ├────┼────┤, for the given columns.
+func hline(left, mid, right, fill string, widths ...int) string {
+	parts := make([]string, len(widths))
+	for i, w := range widths {
+		parts[i] = strings.Repeat(fill, w+2)
+	}
+	return sBorder.Render(left + strings.Join(parts, mid) + right)
+}
+
+// listView is the title line plus a full grid table:
+//
+//	╭─────────┬──────────┬───────╮
+//	│ GROUP   │ NAME     │ VALUE │
+//	╞═════════╪══════════╪═══════╡
+//	│ prod    │ aks-prod │ ...   │
+//	├─────────┼──────────┼───────┤
+//	│ prod    │ db-pw    │ ****  │
+//	╰─────────┴──────────┴───────╯
+func (m *Model) listView() string {
 	gw, nw, vw := m.columnWidths()
-	lines := []string{
-		"  " + sHeader.Render(cell("GROUP", gw)) + "  " + sHeader.Render(cell("NAME", nw)) + "  " + sHeader.Render("VALUE"),
-		sBorder.Render(" " + strings.Repeat("─", m.innerWidth()-2)),
+	v := sBorder.Render("│")
+
+	count := fmt.Sprintf("%d entries", len(m.v.Entries))
+	if m.filter.Value() != "" {
+		count = fmt.Sprintf("%d of %d entries", len(m.visible), len(m.v.Entries))
 	}
-	if len(m.v.Entries) == 0 {
-		return append(lines, "", "  "+sDim.Render("No entries yet.")+" Press "+sKey.Render("a")+" to add one, "+sKey.Render("?")+" for help.")
+	pill := lipgloss.NewStyle().Background(cAccent).Foreground(lipgloss.Color("0")).Bold(true).Render(" vaultui ")
+	lines := []string{pill + "  " + sDim.Render(count)}
+
+	head := func(s string, w int) string { return " " + sHeader.Render(cell(s, w)) + " " }
+	lines = append(lines,
+		hline("╭", "┬", "╮", "─", gw, nw, vw),
+		v+head("GROUP", gw)+v+head("NAME", nw)+v+head("VALUE", vw)+v,
+	)
+
+	msg := ""
+	switch {
+	case len(m.v.Entries) == 0:
+		msg = sDim.Render("No entries yet.") + " Press " + sKey.Render("a") + " to add one, " + sKey.Render("?") + " for help."
+	case len(m.visible) == 0:
+		msg = sDim.Render("No matches for ") + "/" + m.filter.Value()
 	}
-	if len(m.visible) == 0 {
-		return append(lines, "", "  "+sDim.Render("No matches for ")+"/"+m.filter.Value())
+	if msg != "" {
+		span := gw + nw + vw + 8
+		lines = append(lines,
+			hline("╞", "╧", "╡", "═", gw, nw, vw),
+			v+fit(" "+msg, span)+v,
+			hline("╰", "─", "╯", "─", gw, nw, vw),
+		)
+	} else {
+		lines = append(lines, hline("╞", "╪", "╡", "═", gw, nw, vw))
+		end := min(m.offset+m.rows(), len(m.visible))
+		for vi := m.offset; vi < end; vi++ {
+			lines = append(lines, m.row(m.v.Entries[m.visible[vi]], vi == m.cursor, gw, nw, vw))
+			if vi < end-1 {
+				lines = append(lines, hline("├", "┼", "┤", "─", gw, nw, vw))
+			}
+		}
+		lines = append(lines, hline("╰", "┴", "╯", "─", gw, nw, vw))
 	}
-	end := min(m.offset+m.rows(), len(m.visible))
-	for vi := m.offset; vi < end; vi++ {
-		lines = append(lines, m.row(m.v.Entries[m.visible[vi]], vi == m.cursor, gw, nw, vw))
+
+	// keep the statusline pinned to the bottom
+	for len(lines) < m.height-2 {
+		lines = append(lines, "")
 	}
-	return lines
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) row(e vault.Entry, sel bool, gw, nw, vw int) string {
@@ -782,11 +1081,12 @@ func (m *Model) row(e vault.Entry, sel bool, gw, nw, vw int) string {
 	if sel {
 		base = base.Background(cSelBg)
 	}
-	bar := base.Render("  ")
+	v := sBorder.Render("│")
+	pad := base.Render(" ")
+	lead := pad
 	if sel {
-		bar = base.Foreground(cAccent).Bold(true).Render("▌") + base.Render(" ")
+		lead = base.Foreground(cAccent).Bold(true).Render("▌")
 	}
-	gap := base.Render("  ")
 
 	group := base.Foreground(groupColor(e.Group)).Render(cell(e.Group, gw))
 	if e.Group == "" {
@@ -810,7 +1110,7 @@ func (m *Model) row(e vault.Entry, sel bool, gw, nw, vw int) string {
 	if first, _, multi := strings.Cut(val, "\n"); multi {
 		val = first + " ↵"
 	}
-	return bar + group + gap + name + gap + valStyle.Render(cell(val, vw)) + base.Render(" ")
+	return v + lead + group + pad + v + pad + name + pad + v + pad + valStyle.Render(cell(val, vw)) + pad + v
 }
 
 func (m *Model) modeLabel() (string, lipgloss.TerminalColor) {
@@ -861,7 +1161,7 @@ func hints(pairs ...string) string {
 	for i := 0; i+1 < len(pairs); i += 2 {
 		parts = append(parts, sKey.Render(pairs[i])+" "+sDim.Render(pairs[i+1]))
 	}
-	return " " + strings.Join(parts, sDim.Render("  ·  "))
+	return " " + strings.Join(parts, sDim.Render(" · "))
 }
 
 func (m *Model) cmdline() string {
@@ -879,10 +1179,12 @@ func (m *Model) cmdline() string {
 			return " " + sErr.Render(f.msg)
 		case f.msg != "":
 			return " " + sDim.Render(f.msg)
+		case f.insert && len(m.shownSuggestions()) > 0:
+			return hints("tab", "accept group", "ctrl+n/p", "choose", "esc", "normal", "⏎", "done")
 		case f.insert:
 			return hints("esc", "normal", "tab", "next field", "⏎", "done")
 		}
-		return hints("j/k", "move", "i", "insert", "space", "toggle secret", "⏎ :w", "save", ":q", "cancel")
+		return hints("j/k", "move", "i", "insert", "p", "paste", "space", "toggle secret", "⏎ :w", "save", ":q", "cancel")
 	case m.status != "" && m.statusErr:
 		return " " + sErr.Render(m.status)
 	case m.status != "":
@@ -892,7 +1194,7 @@ func (m *Model) cmdline() string {
 	case m.mode == modeHelp:
 		return hints("any key", "back")
 	}
-	return hints("y", "copy", "⏎", "copy+quit", "/", "filter", "a", "add", "e", "edit", "dd", "delete", "q", "quit")
+	return hints("y", "copy", "⏎", "copy+quit", "p", "paste", "/", "filter", "a", "add", "e", "edit", "dd", "delete", "u", "undo", "q", "quit")
 }
 
 func (m *Model) formTitle() string {
@@ -924,8 +1226,55 @@ func (m *Model) formBody() []string {
 			f.inputs[i].Width = inputW
 			val = f.inputs[i].View()
 		}
-		lines = append(lines, marker+label+val, "")
+		lines = append(lines, marker+label+val)
+		if i == fGroup {
+			sugs := m.shownSuggestions()
+			if g := strings.TrimSpace(f.inputs[fGroup].Value()); g != "" && !m.groupExists(g) && len(sugs) == 0 {
+				lines = append(lines, strings.Repeat(" ", 12)+lipgloss.NewStyle().Foreground(cRevealed).Render("+ new group")+sDim.Render(" (no entry uses it yet, check for a typo)"))
+			}
+			lines = append(lines, m.suggestionBox()...)
+		}
+		lines = append(lines, "")
 	}
+	return lines
+}
+
+func (m *Model) groupExists(g string) bool {
+	for _, s := range m.groups() {
+		if strings.EqualFold(s.name, g) {
+			return true
+		}
+	}
+	return false
+}
+
+// suggestionBox draws the group dropdown under the Group field.
+func (m *Model) suggestionBox() []string {
+	sugs := m.shownSuggestions()
+	if len(sugs) == 0 {
+		return nil
+	}
+	nameW := 12
+	for _, s := range sugs {
+		nameW = max(nameW, runewidth.StringWidth(s.name))
+	}
+	nameW = min(nameW, m.innerWidth()-24)
+	idx := min(m.form.sugIdx, len(sugs)-1)
+	indent := strings.Repeat(" ", 12)
+	inner := nameW + 7 // "▌" + name + " " + count(4) + " "
+	lines := []string{indent + sBorder.Render("┌"+strings.Repeat("─", inner)+"┐")}
+	for i, s := range sugs {
+		st := lipgloss.NewStyle()
+		lead := st.Render(" ")
+		if i == idx {
+			st = st.Background(cSelBg)
+			lead = st.Foreground(cAccent).Bold(true).Render("▌")
+		}
+		name := st.Foreground(groupColor(s.name)).Bold(i == idx).Render(cell(s.name, nameW))
+		count := st.Faint(true).Render(fmt.Sprintf(" %4d ", s.count))
+		lines = append(lines, indent+sBorder.Render("│")+lead+name+count+sBorder.Render("│"))
+	}
+	lines = append(lines, indent+sBorder.Render("└"+strings.Repeat("─", inner)+"┘"))
 	return lines
 }
 
@@ -936,8 +1285,9 @@ func (m *Model) helpBody() []string {
 	}{
 		{"Move", [][2]string{{"j / k", "down / up"}, {"gg / G", "top / bottom"}, {"ctrl+d / ctrl+u", "half page"}, {"/", "filter by group or name (⏎ keep, esc clear)"}}},
 		{"Copy", [][2]string{{"y", "copy value, stay open"}, {"⏎", "copy value and quit"}, {"Y", "copy name"}, {"v", "show / hide a secret"}}},
+		{"Paste & undo", [][2]string{{"p", "paste clipboard as the row's value"}, {"u", "undo last change"}, {"ctrl+r", "redo"}}},
 		{"Change", [][2]string{{"a", "add entry"}, {"e", "edit entry (multi-line values open $EDITOR)"}, {"E", "edit entry in $EDITOR"}, {"dd", "delete entry"}}},
-		{"In the form", [][2]string{{"j / k", "move between fields"}, {"i a A I", "insert (S or cc clears the field)"}, {"esc", "back to normal"}, {"space", "toggle secret"}, {"⏎ / :w", "save"}, {"q / :q / :q!", "cancel (:q! discards changes)"}}},
+		{"In the form", [][2]string{{"j / k", "move between fields"}, {"i a A I", "insert (S or cc clears the field)"}, {"esc", "back to normal"}, {"p", "paste clipboard into field"}, {"tab", "accept group suggestion"}, {"space", "toggle secret"}, {"⏎ / :w", "save"}, {"q / :q / :q!", "cancel (:q! discards changes)"}}},
 	}
 	render := func(from, to int) []string {
 		var out []string
@@ -954,7 +1304,7 @@ func (m *Model) helpBody() []string {
 		return append([]string{""}, render(0, len(sections))...)
 	}
 	// two columns side by side
-	left, right := render(0, 2), render(2, 4)
+	left, right := render(0, 3), render(3, len(sections))
 	colW := m.innerWidth() / 2
 	lines := []string{""}
 	for i := 0; i < max(len(left), len(right)); i++ {

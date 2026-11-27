@@ -32,6 +32,8 @@ vaultui --file ~/work.yaml   # use another vault (or set VAULTUI_FILE)
 | `Enter` | copy value and quit |
 | `Y` | copy key name |
 | `v` | show / hide a secret |
+| `p` | paste the clipboard as the value of the row under the cursor |
+| `u` / `Ctrl-r` | undo / redo (paste, edit, delete; for the current session) |
 | `a` / `e` / `E` | add / edit in form / edit in `$EDITOR` |
 | `dd` | delete (asks to confirm) |
 | `?` | help |
@@ -44,6 +46,8 @@ The add/edit form is modal, like nvim. It opens in **NORMAL** mode:
 | `j` / `k` | move between fields |
 | `i` `a` `A` / `I` / `S` `cc` | insert at end / at start / clear field and insert |
 | `Esc` | back to NORMAL |
+| `p` | paste the clipboard into the field |
+| `Ctrl-n` / `Ctrl-p`, `Tab` | choose / accept a group suggestion while typing a group |
 | `Space` | toggle secret (on the Secret field) |
 | `Enter` / `:w` | save |
 | `q` / `:q` / `:q!` | cancel (`:q!` discards unsaved changes) |

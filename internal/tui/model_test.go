@@ -14,6 +14,7 @@ import (
 type harness struct {
 	m      *Model
 	copied []string
+	clip   string
 }
 
 func newHarness(t *testing.T, entries ...vault.Entry) *harness {
@@ -30,6 +31,7 @@ func newHarness(t *testing.T, entries ...vault.Entry) *harness {
 	h := &harness{}
 	h.m = New(v, Deps{
 		Copy:      func(s string) error { h.copied = append(h.copied, s); return nil },
+		Paste:     func() (string, error) { return h.clip, nil },
 		EditorCmd: func(string) *exec.Cmd { return exec.Command("true") },
 	})
 	h.m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
@@ -51,6 +53,10 @@ func (h *harness) keys(ks ...string) tea.Cmd {
 			msg = tea.KeyMsg{Type: tea.KeyCtrlS}
 		case "ctrl+d":
 			msg = tea.KeyMsg{Type: tea.KeyCtrlD}
+		case "ctrl+r":
+			msg = tea.KeyMsg{Type: tea.KeyCtrlR}
+		case "ctrl+n":
+			msg = tea.KeyMsg{Type: tea.KeyCtrlN}
 		case "space":
 			msg = tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
 		default:
@@ -290,5 +296,163 @@ func TestMultilineDisplay(t *testing.T) {
 	h := newHarness(t, vault.Entry{Name: "cert", Value: "-----BEGIN-----\nabc"})
 	if !strings.Contains(h.m.View(), "-----BEGIN----- ↵") {
 		t.Fatal("multi-line values show first line + ↵")
+	}
+}
+
+func TestGridTable(t *testing.T) {
+	h := newHarness(t, sample...)
+	v := h.m.View()
+	for _, s := range []string{"╭", "╞", "╪", "├", "┼", "╰", "┴"} {
+		if !strings.Contains(v, s) {
+			t.Fatalf("grid table should contain %q", s)
+		}
+	}
+	// 4 entries -> 3 row dividers
+	if n := strings.Count(v, "┼"); n != 3*2 {
+		t.Fatalf("want 3 row dividers (2 junctions each), got %d junctions", n)
+	}
+}
+
+func TestPasteIntoRowAndUndoRedo(t *testing.T) {
+	h := newHarness(t, sample...)
+	h.clip = "rg-from-portal\n" // trailing newline from a copy is dropped
+	h.keys("j", "p")             // rg
+	if e, _ := h.m.v.Get("rg"); e.Value != "rg-from-portal" {
+		t.Fatalf("p should paste into the row value, got %q", e.Value)
+	}
+	if h.m.selectedName() != "rg" {
+		t.Fatal("cursor should stay on the pasted row")
+	}
+	h.keys("u")
+	if e, _ := h.m.v.Get("rg"); e.Value != "rg-shared" {
+		t.Fatalf("u should undo the paste, got %q", e.Value)
+	}
+	h.keys("ctrl+r")
+	if e, _ := h.m.v.Get("rg"); e.Value != "rg-from-portal" {
+		t.Fatalf("ctrl+r should redo, got %q", e.Value)
+	}
+	// undo survives on disk too
+	h.keys("u")
+	v2, _ := vault.Open(h.m.v.Path)
+	if e, _ := v2.Get("rg"); e.Value != "rg-shared" {
+		t.Fatal("undo must be saved to the file")
+	}
+	h.keys("u")
+	if !strings.Contains(h.m.View(), "Already at oldest change") {
+		t.Fatal("nothing left to undo")
+	}
+}
+
+func TestPasteEmptyClipboard(t *testing.T) {
+	h := newHarness(t, sample...)
+	h.clip = ""
+	h.keys("j", "p")
+	if e, _ := h.m.v.Get("rg"); e.Value != "rg-shared" || !strings.Contains(h.m.View(), "Clipboard is empty") {
+		t.Fatal("empty clipboard must not change the value")
+	}
+}
+
+func TestUndoDelete(t *testing.T) {
+	h := newHarness(t, sample...)
+	h.keys("d", "d", "y", "u")
+	if len(h.m.v.Entries) != 4 {
+		t.Fatal("u should bring back a deleted entry")
+	}
+}
+
+func TestPasteInFormNormalMode(t *testing.T) {
+	h := newHarness(t, sample...)
+	h.clip = "copied-name"
+	h.keys("a", "p")
+	if got := h.m.form.inputs[fName].Value(); got != "copied-name" {
+		t.Fatalf("p in form NORMAL should paste into the field, got %q", got)
+	}
+	h.clip = "a\nb"
+	h.keys("j", "p")
+	if h.m.form.inputs[fValue].Value() != "" || !strings.Contains(h.m.View(), "several lines") {
+		t.Fatal("multi-line paste into a one-line field should be refused")
+	}
+}
+
+func groupEntries() []vault.Entry {
+	return []vault.Entry{
+		{Name: "a", Group: "prod"}, {Name: "b", Group: "prod"},
+		{Name: "c", Group: "preprod"}, {Name: "d", Group: "aks-npd"},
+		{Name: "e", Group: "staging"},
+	}
+}
+
+func sugNames(h *harness) []string {
+	var out []string
+	for _, s := range h.m.shownSuggestions() {
+		out = append(out, s.name)
+	}
+	return out
+}
+
+func TestGroupSuggestions(t *testing.T) {
+	h := newHarness(t, groupEntries()...)
+	h.keys("a", "k", "i") // Group field, INSERT
+	if got := sugNames(h); len(got) != 4 {
+		t.Fatalf("empty field should suggest all groups, got %v", got)
+	}
+	h.typeText("pr")
+	if got := strings.Join(sugNames(h), ","); got != "preprod,prod" {
+		t.Fatalf("prefix matches, got %s", got)
+	}
+	if !strings.Contains(h.m.View(), "preprod") || !strings.Contains(h.m.View(), "accept group") {
+		t.Fatal("dropdown and hint should be shown")
+	}
+	h.keys("ctrl+n", "tab") // choose 2nd (prod), accept
+	if got := h.m.form.inputs[fGroup].Value(); got != "prod" {
+		t.Fatalf("tab should accept the chosen suggestion, got %q", got)
+	}
+	h.keys("tab") // "prod" already in the field -> nothing to accept -> next field
+	if h.m.form.focus != fName {
+		t.Fatal("tab with no suggestion moves to the next field")
+	}
+}
+
+func TestGroupSuggestionsFuzzyAndNewGroup(t *testing.T) {
+	h := newHarness(t, groupEntries()...)
+	h.keys("a", "k", "i")
+	h.typeText("npd")
+	if got := strings.Join(sugNames(h), ","); got != "aks-npd" {
+		t.Fatalf("substring match, got %s", got)
+	}
+	h.m.form.inputs[fGroup].SetValue("")
+	h.typeText("stg")
+	if got := strings.Join(sugNames(h), ","); got != "staging" {
+		t.Fatalf("fuzzy match, got %s", got)
+	}
+	h.m.form.inputs[fGroup].SetValue("")
+	h.typeText("qa")
+	if !strings.Contains(h.m.View(), "+ new group") {
+		t.Fatal("unknown group should be flagged as new")
+	}
+}
+
+func TestSuggestionsHideOnSoleExactMatch(t *testing.T) {
+	h := newHarness(t, groupEntries()...)
+	h.keys("a", "k", "i")
+	h.typeText("staging")
+	if len(sugNames(h)) != 0 {
+		t.Fatal("dropdown hides when the field already holds the only match")
+	}
+	if strings.Contains(h.m.View(), "+ new group") {
+		t.Fatal("an existing group is not new")
+	}
+}
+
+func TestGroupCaseIsCanonicalized(t *testing.T) {
+	h := newHarness(t, groupEntries()...)
+	h.keys("i") // nothing: list mode ignores i
+	h.keys("a", "i")
+	h.typeText("newone")
+	h.keys("esc", "k", "i")
+	h.typeText("PROD")
+	h.keys("esc", "enter")
+	if e, _ := h.m.v.Get("newone"); e.Group != "prod" {
+		t.Fatalf("PROD should be saved as the existing group prod, got %q", e.Group)
 	}
 }

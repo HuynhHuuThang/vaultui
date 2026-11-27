@@ -31,3 +31,9 @@ func EditorCmd(path string) *exec.Cmd {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd
 }
+
+// Paste returns the macOS clipboard contents via pbpaste.
+func Paste() (string, error) {
+	out, err := exec.Command("pbpaste").Output()
+	return string(out), err
+}
